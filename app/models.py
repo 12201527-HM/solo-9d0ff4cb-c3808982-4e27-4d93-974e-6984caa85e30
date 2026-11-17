@@ -51,3 +51,43 @@ DEP_BADGE = {
     DEP_FAILED: "danger",
     DEP_UNVERIFIED: "warning",
 }
+
+# 副本角色：迁移期间区分“当前副本 / 备用副本 / 已切换的旧副本”
+REP_ROLE_CURRENT = "CURRENT"  # 当前对外服务的副本
+REP_ROLE_STANDBY = "STANDBY"  # 迁移目标副本，已预留/加载中，尚未交接
+REP_ROLE_OLD = "OLD"          # 交接后被撤销的旧副本，确认释放前仍占显存
+
+REP_ROLE_CN = {
+    REP_ROLE_CURRENT: "当前副本",
+    REP_ROLE_STANDBY: "备用副本",
+    REP_ROLE_OLD: "旧副本",
+}
+
+# 迁移状态
+MIG_RESERVED = "RESERVED"      # 目标显存已预留，新副本加载中（尚未确认）
+MIG_READY = "READY"            # 新副本确认 LOADED，可切换当前副本
+MIG_SWITCHED = "SWITCHED"      # 已切换当前副本，旧副本撤销/释放中
+MIG_COMPLETED = "COMPLETED"    # 旧副本确认释放，该部署已离开源节点
+MIG_FAILED = "FAILED"          # 容量不足外的明确失败：目标预留已确认无占用并释放，旧副本保留
+MIG_UNVERIFIED = "UNVERIFIED"  # 加载/卸载结果不明，两处占用保留，待节点恢复后对账
+
+MIG_TERMINAL = (MIG_COMPLETED, MIG_FAILED)
+MIG_ACTIVE = (MIG_RESERVED, MIG_READY, MIG_SWITCHED, MIG_UNVERIFIED)
+
+MIG_STATUS_CN = {
+    MIG_RESERVED: "目标加载中",
+    MIG_READY: "待切换",
+    MIG_SWITCHED: "撤销旧副本中",
+    MIG_COMPLETED: "迁移完成",
+    MIG_FAILED: "迁移失败",
+    MIG_UNVERIFIED: "待核",
+}
+
+MIG_BADGE = {
+    MIG_RESERVED: "info",
+    MIG_READY: "warning",
+    MIG_SWITCHED: "info",
+    MIG_COMPLETED: "success",
+    MIG_FAILED: "danger",
+    MIG_UNVERIFIED: "warning",
+}

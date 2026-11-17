@@ -30,7 +30,26 @@ def _nodes_from_env() -> list[NodeConfig]:
     return nodes
 
 
-DB_PATH = os.environ.get("PLATFORM_DB", os.path.join("data", "platform.db"))
+def _db_path() -> str:
+    # 运行时读取环境变量，便于测试在同一进程内切换独立库
+    return os.environ.get("PLATFORM_DB", os.path.join("data", "platform.db"))
+
+
+class _DbPathProxy:
+    def __str__(self) -> str:
+        return _db_path()
+
+    def __fspath__(self) -> str:
+        return _db_path()
+
+    def __eq__(self, other) -> bool:
+        return _db_path() == other
+
+    def __hash__(self) -> int:
+        return hash(_db_path())
+
+
+DB_PATH = _DbPathProxy()
 # 单次节点 HTTP 调用超时（失联/慢响应判定）
 CALL_TIMEOUT = float(os.environ.get("NODE_CALL_TIMEOUT", "1.5"))
 # 等待节点确认加载完成的上限，超时后保留占用转待核

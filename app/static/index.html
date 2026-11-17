@@ -118,7 +118,7 @@ async function refresh(){
     const [nodes, deps, events] = await Promise.all([
       api('/api/nodes'), api('/api/deployments'), api('/api/events?limit=20')
     ]);
-    renderNodes(nodes); renderFaults(nodes); renderDeps(deps); renderEvents(events);
+    renderNodes(nodes); renderFaults(nodes); renderDeps(deps, nodes); renderEvents(events);
     document.getElementById('clock').textContent = '更新于 ' + new Date().toLocaleTimeString();
   }catch(e){ toast('刷新失败: '+e.message, true); }
 }
@@ -129,10 +129,12 @@ function renderNodes(nodes){
     const cls = pct>=100?'full':(pct>=70?'warn':'');
     const online = n.online===true ? badge('在线','success')
       : n.online===false ? badge('失联','danger') : badge('未探测','secondary');
+    const drain = n.drainable ? badge('可下线','success') : badge('不可下线','warning');
     return `<div class="node">
-      <div class="title"><span>${esc(n.name)} <span class="muted">(${esc(n.node_id)})</span></span>${online}</div>
+      <div class="title"><span>${esc(n.name)} <span class="muted">(${esc(n.node_id)})</span></span><span>${online} ${drain}</span></div>
       <div class="bar"><div class="${cls}" style="width:${pct}%"></div></div>
       <div class="muted">已预留 ${n.used_mb} / ${n.capacity_mb} MB · 剩余 ${n.free_mb} MB
+      · 服务中副本 ${n.serving_replica_count} · 占用中 ${n.held_replica_count}
       ${n.mode?` · 模拟模式: ${esc(n.mode)}`:''}<br>${esc(n.detail||'')} · ${esc(n.last_check||'')}</div>
     </div>`;
   }).join('');
@@ -164,26 +166,57 @@ async function resetNode(id){
 const DEP_BADGE={AVAILABLE:'success',FAILED:'danger',UNVERIFIED:'warning',PENDING:'info'};
 const REP_BADGE={LOADED:'success',LOAD_FAILED:'danger',TIMEOUT:'warning',UNVERIFIED:'warning',
   RELEASING:'info',PENDING:'secondary',LOADING:'info',RELEASED:'secondary'};
+const MIG_BADGE={RESERVED:'info',READY:'warning',SWITCHED:'info',COMPLETED:'success',
+  FAILED:'danger',UNVERIFIED:'warning'};
 
-function renderDeps(deps){
+function renderDeps(deps, nodes){
   document.getElementById('deployments').innerHTML = deps.map(d=>{
     const reps = d.replicas.map(r=>`<div class="rep">
-      ${esc(r.id)} · ${esc(r.node_name)} · epoch ${r.epoch} · ${badge(r.status_cn, REP_BADGE[r.status]||'secondary')}
+      ${esc(r.id)} · ${esc(r.node_name)} · epoch ${r.epoch} · ${esc(r.role_cn)} · ${badge(r.status_cn, REP_BADGE[r.status]||'secondary')}
       ${r.last_error?`<div class="reason">${esc(r.last_error)}</div>`:''}
     </div>`).join('');
+    const migs = (d.migrations||[]).map(m=>`<div class="rep">
+      ${esc(m.id)} · ${badge(m.status_cn, MIG_BADGE[m.status]||'secondary')}
+      ${esc(sourceName(nodes,m.source_node_id))} → ${esc(targetName(nodes,m.target_node_id))}
+      ${m.status==='COMPLETED'?badge('源节点可下线','success'):''}
+      <div class="reason">${esc(m.reason||'')}</div>
+      ${m.status==='READY'?`<button onclick="switchMig('${m.id}')">切换当前副本并撤销旧副本</button>`:''}
+    </div>`).join('');
+    const single = d.replica_count===1;
+    const hasActiveMig = (d.migrations||[]).some(m=>!['COMPLETED','FAILED'].includes(m.status));
+    const otherNodes = (nodes||[]).filter(n=>n.node_id!==d.current_node_id);
+    const migBtns = single && d.raw_status==='AVAILABLE' && !hasActiveMig
+      ? otherNodes.map(n=>`<button class="warn" onclick="migrate('${d.id}','${n.node_id}')">迁至 ${esc(n.name)}</button>`).join('')
+      : '';
     return `<tr>
-      <td><b>${esc(d.model_name)}</b><br><span class="muted">${esc(d.id)}<br>尝试 ${d.attempts} 次 · epoch ${d.epoch}</span></td>
+      <td><b>${esc(d.model_name)}</b><br><span class="muted">${esc(d.id)}<br>尝试 ${d.attempts} 次 · epoch ${d.epoch}
+      ${d.current_node_name?`<br>当前副本：${esc(d.current_node_name)}`:''}</span></td>
       <td>${d.replica_count} 副本 × ${d.mem_per_replica_mb}MB</td>
       <td>${badge(d.status_cn, DEP_BADGE[d.status])}<div class="reason">${esc(d.reason||'')}</div></td>
       <td style="min-width:280px">${reps}
+        ${migs?`<div class="muted" style="margin-top:4px">迁移交接：</div>${migs}`:''}
         <details><summary>事件流水</summary><div class="events">
           ${d.events.map(e=>`<div>${esc(e.created_at)} [${esc(e.event_type)}] ${esc(e.detail||'')}</div>`).join('')}
         </div></details></td>
       <td style="white-space:nowrap">
         <button onclick="act('${d.id}','reconcile')">手动对账</button>
-        <button class="warn" ${d.status!=='FAILED'?'disabled':''} onclick="act('${d.id}','retry')">重试</button>
+        <button class="warn" ${d.raw_status!=='FAILED'?'disabled':''} onclick="act('${d.id}','retry')">重试</button>
+        ${migBtns}
       </td></tr>`;
   }).join('') || '<tr><td colspan="5" class="muted">暂无部署</td></tr>';
+}
+function sourceName(nodes, id){ const n=(nodes||[]).find(x=>x.node_id===id); return n?n.name:id; }
+function targetName(nodes, id){ const n=(nodes||[]).find(x=>x.node_id===id); return n?n.name:id; }
+async function migrate(depId, nodeId){
+  try{ const r = await api(`/api/deployments/${depId}/migrate`,
+    {method:'POST',body:JSON.stringify({target_node_id:nodeId})});
+    toast('迁移已受理: '+r.id+'，目标显存已预留，等待新副本确认'); refresh();
+  }catch(e){ toast(e.message,true); }
+}
+async function switchMig(migId){
+  try{ await api(`/api/migrations/${migId}/switch`,{method:'POST'});
+    toast('已切换当前副本，正在撤销源节点旧副本'); refresh();
+  }catch(e){ toast(e.message,true); }
 }
 async function act(id, kind){
   try{ const r = await api(`/api/deployments/${id}/${kind}`,{method:'POST'});

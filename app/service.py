@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -48,6 +49,14 @@ def init_db() -> None:
                 "VALUES(?,?,?,?,?)",
                 (n.node_id, n.name, n.base_url, n.capacity_mb, now()),
             )
+
+
+def reset_runtime() -> None:
+    """重置内存态节点在线信息（测试在同一进程内复用模块时调用）。"""
+    for n in config.NODES:
+        NODE_RUNTIME[n.node_id] = {
+            "online": None, "last_check": None, "detail": "尚未探测", "mode": ""
+        }
 
 
 def log_event(conn, event_type: str, detail: str, deployment_id: str | None = None,
@@ -105,12 +114,26 @@ def node_book() -> list[dict[str, Any]]:
     rows = db.query("SELECT * FROM nodes ORDER BY node_id")
     out = []
     for r in rows:
-        used = _node_usage(db.connect(), r["node_id"])
+        conn = db.connect()
+        used = _node_usage(conn, r["node_id"])
         rt = NODE_RUNTIME.get(r["node_id"], {})
+        held = conn.execute(
+            "SELECT COUNT(*) AS c FROM replicas WHERE node_id=? AND status IN (%s)"
+            % ",".join("?" * len(config.RESERVED_STATUSES)),
+            (r["node_id"], *config.RESERVED_STATUSES),
+        ).fetchone()["c"]
+        serving = conn.execute(
+            "SELECT COUNT(*) AS c FROM replicas WHERE node_id=? AND role=? AND status=?",
+            (r["node_id"], models.REP_ROLE_CURRENT, models.REP_LOADED),
+        ).fetchone()["c"]
+        # 可下线：该节点已无任何对外服务的当前副本（迁移源在旧副本确认释放前仍占显存、不能提示可下线）
+        drainable = serving == 0
         out.append({
             "node_id": r["node_id"], "name": r["name"], "base_url": r["base_url"],
             "capacity_mb": r["capacity_mb"], "used_mb": used,
             "free_mb": r["capacity_mb"] - used,
+            "held_replica_count": held, "serving_replica_count": serving,
+            "drainable": drainable,
             "online": rt.get("online"), "detail": rt.get("detail", ""),
             "mode": rt.get("mode", ""), "last_check": rt.get("last_check"),
         })
@@ -211,8 +234,10 @@ def _evaluate(conn, dep_id: str) -> None:
     reps = conn.execute(
         "SELECT * FROM replicas WHERE deployment_id=? ORDER BY seq,epoch", (dep_id,)
     ).fetchall()
-    # 只看当前 epoch 的副本
-    reps = [r for r in reps if r["epoch"] == dep["epoch"]]
+    # 只看当前 epoch 且承担当前副本角色的副本；迁移中的备用/旧副本状态由迁移单单独跟踪，
+    # 不能把部署本身打成待核/失败（旧副本保留期间对外服务仍由当前副本承担）
+    reps = [r for r in reps
+            if r["epoch"] == dep["epoch"] and r["role"] == models.REP_ROLE_CURRENT]
     statuses = {r["status"] for r in reps}
 
     new_status = dep["status"]
@@ -250,6 +275,12 @@ def _evaluate(conn, dep_id: str) -> None:
             (new_status, reason, now(), dep_id),
         )
         log_event(conn, "DEP_" + new_status, reason, dep_id)
+    # 副本状态变化后联动刷新该部署所有迁移单的状态
+    for m in conn.execute(
+        "SELECT id FROM migrations WHERE deployment_id=? AND status NOT IN (?,?)",
+        (dep_id, models.MIG_COMPLETED, models.MIG_FAILED),
+    ).fetchall():
+        refresh_migration(conn, m["id"])
 
 
 # ---------------------------------------------------------------- 加载编排
@@ -408,9 +439,11 @@ async def reconcile(dep_id: str) -> dict:
     dep = db.query_one("SELECT * FROM deployments WHERE id=?", (dep_id,))
     if not dep:
         raise HTTPException(404, "部署不存在")
+    # 对账覆盖该部署所有 epoch 中仍占显存的副本（迁移期间旧 epoch 的旧副本也要核实）
     reps = db.query(
-        "SELECT * FROM replicas WHERE deployment_id=? AND epoch=? ORDER BY seq",
-        (dep_id, dep["epoch"]),
+        "SELECT * FROM replicas WHERE deployment_id=? "
+        "AND status NOT IN (?,?) ORDER BY epoch,seq",
+        (dep_id, models.REP_RELEASED, models.REP_LOAD_FAILED),
     )
     notes: list[str] = []
     for rep in reps:
@@ -476,10 +509,10 @@ async def reconcile(dep_id: str) -> dict:
                     notes.append(f"{node.name} 上副本处于 {remote}，维持 {models.REP_STATUS_CN[st]}")
             _evaluate(conn, dep_id)
 
-    # 对账中新出现的待核/不一致副本，自动发起撤销
+    # 对账中新出现的待核/不一致副本，自动发起撤销（不限 epoch，含迁移旧副本）
     for rep in db.query(
-        "SELECT * FROM replicas WHERE deployment_id=? AND epoch=? AND status IN (?,?)",
-        (dep_id, dep["epoch"], models.REP_UNVERIFIED, models.REP_RELEASING),
+        "SELECT * FROM replicas WHERE deployment_id=? AND status IN (?,?)",
+        (dep_id, models.REP_UNVERIFIED, models.REP_RELEASING),
     ):
         await request_release(rep["id"], "对账后撤销旧加载")
 
@@ -497,6 +530,13 @@ def retry_deployment(dep_id: str) -> dict:
             raise HTTPException(404, "部署不存在")
         if dep["status"] != models.DEP_FAILED:
             raise HTTPException(409, f"仅失败部署可重试，当前状态为 {models.DEP_STATUS_CN[dep['status']]}")
+
+        active_mig = conn.execute(
+            "SELECT id FROM migrations WHERE deployment_id=? AND status NOT IN (?,?)",
+            (dep_id, models.MIG_COMPLETED, models.MIG_FAILED),
+        ).fetchone()
+        if active_mig:
+            raise HTTPException(409, "该部署存在进行中的迁移，需先收尾后再重试")
 
         new_epoch = dep["epoch"] + 1
         old_reps = conn.execute(
@@ -548,6 +588,254 @@ def retry_deployment(dep_id: str) -> dict:
     return get_deployment(dep_id)
 
 
+# ---------------------------------------------------------------- 迁移/交接
+def _derive_migration_state(m: sqlite3.Row, target: sqlite3.Row | None,
+                            old: sqlite3.Row | None) -> tuple[str, str]:
+    """依据迁移单关联副本的真实状态推导迁移状态与说明（纯函数，不写库）。"""
+    tid = m["target_replica_id"]
+    oid = m["old_replica_id"]
+    bad = {models.REP_TIMEOUT, models.REP_UNVERIFIED, models.REP_RELEASING}
+
+    if not tid:
+        return models.MIG_RESERVED, "目标副本尚未创建"
+    if target is None:
+        return models.MIG_UNVERIFIED, "目标副本记录缺失，待核"
+
+    # ---- 交接前：目标副本在加载 ----
+    if oid is None or old is None or old["role"] != models.REP_ROLE_OLD:
+        if target["status"] in bad:
+            return models.MIG_UNVERIFIED, f"目标副本{models.REP_STATUS_CN[target['status']]}，结果不明，两处占用保留待核"
+        if target["status"] == models.REP_LOADED:
+            return models.MIG_READY, "新副本已确认加载，可切换当前副本"
+        if target["status"] == models.REP_LOAD_FAILED:
+            return models.MIG_FAILED, "目标明确加载失败，目标预留已确认无占用并释放；旧副本保留继续服务"
+        return models.MIG_RESERVED, "目标显存已预留，新副本加载中"
+
+    # ---- 交接后：当前副本已切到目标，旧副本撤销中 ----
+    if target["status"] != models.REP_LOADED or target["role"] != models.REP_ROLE_CURRENT:
+        return models.MIG_UNVERIFIED, "交接后目标副本状态异常，待核"
+    if old["status"] in (models.REP_RELEASED, models.REP_LOAD_FAILED):
+        return models.MIG_COMPLETED, "旧副本已确认释放，该部署已离开源节点，源节点可下线"
+    if old["status"] in bad:
+        return models.MIG_UNVERIFIED, f"旧副本{models.REP_STATUS_CN[old['status']]}，卸载结果不明，两处显存保留待核"
+    return models.MIG_SWITCHED, "已切换当前副本，等待旧副本确认释放（两处显存均计入账本）"
+
+
+def refresh_migration(conn, mig_id: str) -> dict | None:
+    """重新推导并落库迁移单状态；状态变化时写事件。返回更新后的迁移行。"""
+    m = conn.execute("SELECT * FROM migrations WHERE id=?", (mig_id,)).fetchone()
+    if not m:
+        return None
+    target = conn.execute(
+        "SELECT * FROM replicas WHERE id=?", (m["target_replica_id"],)
+    ).fetchone() if m["target_replica_id"] else None
+    old = conn.execute(
+        "SELECT * FROM replicas WHERE id=?", (m["old_replica_id"],)
+    ).fetchone() if m["old_replica_id"] else None
+    new_status, reason = _derive_migration_state(m, target, old)
+    if new_status != m["status"] or reason != m["reason"]:
+        conn.execute(
+            "UPDATE migrations SET status=?,reason=?,updated_at=? WHERE id=?",
+            (new_status, reason, now(), mig_id),
+        )
+        log_event(conn, "MIG_" + new_status, reason, m["deployment_id"],
+                  node_id=m["target_node_id"])
+    return conn.execute("SELECT * FROM migrations WHERE id=?", (mig_id,)).fetchone()
+
+
+def create_migration(dep_id: str, target_node_id: str | None = None) -> dict:
+    """值班员发起单副本迁移：先在目标节点预留显存并加载新副本，暂不切换。"""
+    with db.tx() as conn:
+        dep = conn.execute("SELECT * FROM deployments WHERE id=?", (dep_id,)).fetchone()
+        if not dep:
+            raise HTTPException(404, "部署不存在")
+        if dep["replica_count"] != 1:
+            raise HTTPException(409, "迁移仅支持单副本模型部署")
+        if dep["status"] != models.DEP_AVAILABLE:
+            raise HTTPException(409, f"仅可用部署可迁移，当前状态为 {models.DEP_STATUS_CN[dep['status']]}")
+
+        active = conn.execute(
+            "SELECT id FROM migrations WHERE deployment_id=? AND status NOT IN (?,?)",
+            (dep_id, models.MIG_COMPLETED, models.MIG_FAILED),
+        ).fetchone()
+        if active:
+            raise HTTPException(409, f"该部署已有进行中的迁移（{active['id']}），请勿重复提交")
+
+        cur = conn.execute(
+            "SELECT * FROM replicas WHERE deployment_id=? AND role=? AND status=?",
+            (dep_id, models.REP_ROLE_CURRENT, models.REP_LOADED),
+        ).fetchall()
+        if len(cur) != 1:
+            raise HTTPException(409, "未找到唯一的当前已加载副本，无法迁移")
+        src_rep = cur[0]
+        src_node = config.NODE_MAP.get(src_rep["node_id"])
+        if not src_node:
+            raise HTTPException(409, "源节点已不存在，无法迁移")
+
+        if target_node_id is None:
+            others = [n for n in config.NODES if n.node_id != src_node.node_id]
+            if not others:
+                raise HTTPException(409, "没有可迁入的其他节点")
+            target_node_id = others[0].node_id
+        tgt_node = config.NODE_MAP.get(target_node_id)
+        if not tgt_node:
+            raise HTTPException(404, "目标节点不存在")
+        if tgt_node.node_id == src_node.node_id:
+            raise HTTPException(409, "目标节点不能与源节点相同")
+        tgt_row = conn.execute("SELECT * FROM nodes WHERE node_id=?",
+                               (tgt_node.node_id,)).fetchone()
+
+        # 账本预留检查与插入在同一写事务：旧副本仍占源节点，目标预留后两处都计入账本
+        free = tgt_row["capacity_mb"] - _node_usage(conn, tgt_node.node_id)
+        if free < dep["mem_per_replica_mb"]:
+            raise HTTPException(
+                409,
+                f"目标节点 {tgt_node.name} 剩余显存 {free}MB，不足 {dep['mem_per_replica_mb']}MB，"
+                "迁移未创建，旧副本保留",
+            )
+
+        # 新副本 epoch 必须大于该部署任何历史副本，避免 rid 冲突并天然拒绝旧 epoch 回执
+        max_epoch_row = conn.execute(
+            "SELECT COALESCE(MAX(epoch),0) AS e FROM replicas WHERE deployment_id=?",
+            (dep_id,),
+        ).fetchone()
+        new_epoch = max_epoch_row["e"] + 1
+        ts = now()
+        rid = f"{dep_id}-r1-e{new_epoch}"
+        mig_id = "mig-" + uuid.uuid4().hex[:10]
+        conn.execute(
+            "INSERT INTO replicas(id,deployment_id,node_id,seq,epoch,status,mem_mb,"
+            "last_error,created_at,updated_at,role,migration_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rid, dep_id, tgt_node.node_id, 1, new_epoch, models.REP_PENDING,
+             dep["mem_per_replica_mb"], None, ts, ts,
+             models.REP_ROLE_STANDBY, mig_id),
+        )
+        conn.execute(
+            "INSERT INTO migrations(id,deployment_id,source_node_id,target_node_id,"
+            "target_replica_id,old_replica_id,mem_mb,status,reason,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (mig_id, dep_id, src_node.node_id, tgt_node.node_id, rid, None,
+             dep["mem_per_replica_mb"], models.MIG_RESERVED,
+             "目标显存已预留，新副本加载中", ts, ts),
+        )
+        log_event(conn, "MIG_RESERVE",
+                  f"迁移 {dep['model_name']}：在 {tgt_node.name} 预留 "
+                  f"{dep['mem_per_replica_mb']}MB（源 {src_node.name} 旧副本仍服务，两处均占账本）",
+                  dep_id, rid, tgt_node.node_id)
+
+    _spawn(_load_replica(rid))
+    return get_migration(mig_id)
+
+
+async def switch_migration(mig_id: str) -> dict:
+    """将当前副本切换到已确认加载的目标副本，并撤销源节点旧副本。
+
+    重复点击幂等：非 READY 状态直接拒绝；切换在写事务内带状态条件完成，
+    旧 epoch 的迟到回执无法把旧副本重新设为当前。"""
+    with db.tx() as conn:
+        m = conn.execute("SELECT * FROM migrations WHERE id=?", (mig_id,)).fetchone()
+        if not m:
+            raise HTTPException(404, "迁移单不存在")
+        if m["status"] == models.MIG_SWITCHED:
+            return get_migration(mig_id)  # 已切换：幂等返回，不重复处理
+        if m["status"] != models.MIG_READY:
+            raise HTTPException(
+                409, f"仅“待切换”的迁移可切换，当前状态为 {models.MIG_STATUS_CN.get(m['status'], m['status'])}：{m['reason']}"
+            )
+        target = conn.execute(
+            "SELECT * FROM replicas WHERE id=?", (m["target_replica_id"],)
+        ).fetchone()
+        old = conn.execute(
+            "SELECT * FROM replicas WHERE deployment_id=? AND role=? AND status=?",
+            (m["deployment_id"], models.REP_ROLE_CURRENT, models.REP_LOADED),
+        ).fetchall()
+        if not target or target["status"] != models.REP_LOADED:
+            raise HTTPException(409, "目标副本尚未确认加载，不能切换")
+        if len(old) != 1 or old[0]["node_id"] != m["source_node_id"]:
+            raise HTTPException(409, "源当前副本状态已变化，拒绝切换")
+        # 交接尚未切换而源节点失联：旧副本真实状态不可知，禁止切换，
+        # 部署也不得标可用（get_deployment 中按在线状态降级），待源节点恢复后再交接
+        src_rt = NODE_RUNTIME.get(m["source_node_id"], {})
+        if src_rt.get("online") is False:
+            raise HTTPException(
+                409,
+                f"源节点 {config.NODE_MAP[m['source_node_id']].name} 失联（{src_rt.get('detail', '')}），"
+                "旧副本状态不可核实，恢复前不能切换",
+            )
+        old_rep = old[0]
+        ts = now()
+        # 目标升为当前副本；旧副本降为 OLD 并进入释放中（确认释放前两处显存都计入账本）
+        conn.execute(
+            "UPDATE replicas SET role=?,updated_at=? WHERE id=?",
+            (models.REP_ROLE_CURRENT, ts, target["id"]),
+        )
+        conn.execute(
+            "UPDATE replicas SET role=?,status=?,last_error=?,updated_at=? WHERE id=?",
+            (models.REP_ROLE_OLD, models.REP_RELEASING, "迁移切换：撤销源节点旧副本",
+             ts, old_rep["id"]),
+        )
+        conn.execute(
+            "UPDATE migrations SET old_replica_id=?,status=?,reason=?,updated_at=? WHERE id=?",
+            (old_rep["id"], models.MIG_SWITCHED,
+             "已切换当前副本，旧副本撤销中（确认释放前两处显存均计入账本）", ts, mig_id),
+        )
+        log_event(conn, "MIG_SWITCH",
+                  f"当前副本切换至 {m['target_node_id']} 的新副本 {target['id']}；"
+                  f"源节点 {m['source_node_id']} 旧副本 {old_rep['id']} 开始撤销",
+                  m["deployment_id"], old_rep["id"], m["source_node_id"])
+        old_rid = old_rep["id"]
+        dep_id = m["deployment_id"]
+        new_epoch = target["epoch"]
+        dep_row = conn.execute("SELECT * FROM deployments WHERE id=?",
+                               (m["deployment_id"],)).fetchone()
+        # 部署 epoch 推进到新当前副本所在 epoch：_evaluate 自此只跟踪新当前副本，
+        # 旧 epoch 副本的任何迟到回执都无法再影响部署/当前副本判定
+        conn.execute(
+            "UPDATE deployments SET epoch=?,reason=?,updated_at=? WHERE id=?",
+            (new_epoch,
+             f"迁移切换：当前副本已迁至 {m['target_node_id']}，旧副本撤销中",
+             ts, m["deployment_id"]),
+        )
+        if dep_row["epoch"] != new_epoch:
+            log_event(conn, "MIG_EPOCH",
+                      f"部署 epoch {dep_row['epoch']} -> {new_epoch}",
+                      m["deployment_id"])
+
+    # 事务外向源节点下发卸载（幂等，传输失败则保留占用待对账，由轮询/对账继续收尾）
+    await request_release(old_rid, "迁移切换：撤销源节点旧副本")
+    with db.tx() as conn:
+        refresh_migration(conn, mig_id)
+    return get_migration(mig_id)
+
+
+def list_migrations() -> list[dict]:
+    rows = db.query("SELECT * FROM migrations ORDER BY created_at DESC")
+    return [_migration_view(r["id"]) for r in rows]
+
+
+def get_migration(mig_id: str) -> dict:
+    m = db.query_one("SELECT * FROM migrations WHERE id=?", (mig_id,))
+    if not m:
+        raise HTTPException(404, "迁移单不存在")
+    return _migration_view(mig_id)
+
+
+def _migration_view(mig_id: str) -> dict[str, Any]:
+    with db.tx() as conn:
+        m = refresh_migration(conn, mig_id)
+    d = dict(m)
+    d["status_cn"] = models.MIG_STATUS_CN[m["status"]]
+    d["source_node_name"] = config.NODE_MAP.get(
+        m["source_node_id"], config.NodeConfig(m["source_node_id"], m["source_node_id"], "", 0)
+    ).name
+    d["target_node_name"] = config.NODE_MAP.get(
+        m["target_node_id"], config.NodeConfig(m["target_node_id"], m["target_node_id"], "", 0)
+    ).name
+    d["terminal"] = m["status"] in models.MIG_TERMINAL
+    return d
+
+
 # ---------------------------------------------------------------- 健康监测
 async def health_monitor_once() -> None:
     for n in config.NODES:
@@ -587,15 +875,51 @@ def get_deployment(dep_id: str) -> dict:
     events = db.query(
         "SELECT * FROM events WHERE deployment_id=? ORDER BY id DESC LIMIT 20", (dep_id,)
     )
+    migs = db.query(
+        "SELECT * FROM migrations WHERE deployment_id=? ORDER BY created_at", (dep_id,)
+    )
     d = dict(dep)
+    # raw_status 为库内状态；status 为对外有效状态：交接尚未切换而源节点失联时不得仍标可用
+    d["raw_status"] = dep["status"]
+    effective = dep["status"]
+    effective_reason = dep["reason"]
+    current_node = None
+    for r in reps:
+        if r["role"] == models.REP_ROLE_CURRENT and r["status"] == models.REP_LOADED:
+            current_node = r["node_id"]
     d["status_cn"] = models.DEP_STATUS_CN[dep["status"]]
     d["replicas"] = []
     for r in reps:
         rr = dict(r)
         rr["status_cn"] = models.REP_STATUS_CN[r["status"]]
+        rr["role_cn"] = models.REP_ROLE_CN.get(r["role"], r["role"])
         rr["node_name"] = config.NODE_MAP[r["node_id"]].name
         d["replicas"].append(rr)
     d["events"] = [dict(e) for e in events]
+
+    d["migrations"] = []
+    for m in migs:
+        mv = dict(m)
+        mv["status_cn"] = models.MIG_STATUS_CN[m["status"]]
+        d["migrations"].append(mv)
+        if m["status"] in models.MIG_ACTIVE and m["old_replica_id"] is None:
+            # 交接尚未切换：源节点失联 => 该部署不能继续标可用
+            src_rt = NODE_RUNTIME.get(m["source_node_id"], {})
+            if src_rt.get("online") is False:
+                effective = models.DEP_UNVERIFIED
+                effective_reason = (
+                    f"迁移 {m['id']} 尚未切换当前副本，源节点 "
+                    f"{config.NODE_MAP[m['source_node_id']].name} 已失联："
+                    f"{src_rt.get('detail', '')}，保留占用待核，恢复后继续交接"
+                )
+
+    d["status"] = effective
+    d["status_cn"] = models.DEP_STATUS_CN[effective]
+    d["reason"] = effective_reason
+    d["current_node_id"] = current_node
+    d["current_node_name"] = (
+        config.NODE_MAP[current_node].name if current_node else None
+    )
     return d
 
 

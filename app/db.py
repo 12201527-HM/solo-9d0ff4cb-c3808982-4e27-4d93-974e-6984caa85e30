@@ -11,6 +11,7 @@ from . import config
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
+_conn_db_path: str | None = None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
@@ -44,10 +45,26 @@ CREATE TABLE IF NOT EXISTS replicas (
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     confirmed_at   TEXT,
-    released_at    TEXT
+    released_at    TEXT,
+    role           TEXT NOT NULL DEFAULT 'CURRENT',
+    migration_id   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_replicas_dep ON replicas(deployment_id);
 CREATE INDEX IF NOT EXISTS idx_replicas_node ON replicas(node_id);
+CREATE TABLE IF NOT EXISTS migrations (
+    id                 TEXT PRIMARY KEY,
+    deployment_id      TEXT NOT NULL REFERENCES deployments(id),
+    source_node_id     TEXT NOT NULL,
+    target_node_id     TEXT NOT NULL,
+    target_replica_id  TEXT,
+    old_replica_id     TEXT,
+    mem_mb             INTEGER NOT NULL,
+    status             TEXT NOT NULL,
+    reason             TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_migrations_dep ON migrations(deployment_id);
 CREATE TABLE IF NOT EXISTS events (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     deployment_id  TEXT,
@@ -60,16 +77,35 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """轻量迁移：旧库缺少迁移功能引入的列时补齐（SQLite 不支持 IF NOT EXISTS 加列）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(replicas)").fetchall()}
+    if "role" not in cols:
+        conn.execute("ALTER TABLE replicas ADD COLUMN role TEXT NOT NULL DEFAULT 'CURRENT'")
+    if "migration_id" not in cols:
+        conn.execute("ALTER TABLE replicas ADD COLUMN migration_id TEXT")
+
+
 def connect() -> sqlite3.Connection:
-    global _conn
+    global _conn, _conn_db_path
+    # 允许运行时切换库路径（测试在同一进程内用不同 PLATFORM_DB 隔离数据）
+    db_path = str(config.DB_PATH)
+    if _conn is not None and _conn_db_path != db_path:
+        try:
+            _conn.close()
+        except Exception:
+            pass
+        _conn = None
     if _conn is None:
-        os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
-        _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, timeout=30)
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        _conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA foreign_keys=ON")
         _conn.execute("PRAGMA busy_timeout=30000")
         _conn.executescript(SCHEMA)
+        _ensure_columns(_conn)
+        _conn_db_path = db_path
     return _conn
 
 

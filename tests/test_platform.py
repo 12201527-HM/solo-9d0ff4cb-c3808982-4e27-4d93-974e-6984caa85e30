@@ -66,6 +66,7 @@ async def client():
                                  timeout=10) as c:
         # 手动初始化（不走 lifespan），并替换服务里的全局 httpx client
         service.init_db()
+        service.reset_runtime()
         await service.node_client.close()
         service.node_client._client = httpx.AsyncClient(
             base_url="http://platform", transport=transport, timeout=1.0

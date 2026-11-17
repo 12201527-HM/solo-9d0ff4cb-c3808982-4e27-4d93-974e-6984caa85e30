@@ -21,6 +21,10 @@ class DeployBody(BaseModel):
     replica_count: Literal[1, 2]
 
 
+class MigrateBody(BaseModel):
+    target_node_id: str | None = None
+
+
 class ControlBody(BaseModel):
     mode: Literal["normal", "slow", "fail", "unreachable"] | None = None
     load_delay: float | None = Field(default=None, ge=0, le=60)
@@ -102,6 +106,28 @@ async def retry_deployment(dep_id: str):
 @app.post("/api/deployments/{dep_id}/reconcile")
 async def reconcile(dep_id: str):
     return await service.reconcile(dep_id)
+
+
+@app.post("/api/deployments/{dep_id}/migrate", status_code=202)
+async def migrate_deployment(dep_id: str, body: MigrateBody):
+    """发起单副本迁移：预留目标显存并加载新副本（暂不切换）。"""
+    return service.create_migration(dep_id, body.target_node_id)
+
+
+@app.get("/api/migrations")
+async def list_migrations():
+    return service.list_migrations()
+
+
+@app.get("/api/migrations/{mig_id}")
+async def get_migration(mig_id: str):
+    return service.get_migration(mig_id)
+
+
+@app.post("/api/migrations/{mig_id}/switch")
+async def switch_migration(mig_id: str):
+    """确认新副本后切换当前副本并撤销旧副本（重复点击幂等）。"""
+    return await service.switch_migration(mig_id)
 
 
 @app.get("/api/events")
